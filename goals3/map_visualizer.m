@@ -1,33 +1,3 @@
-% map_visualizer.m -- Goals 3: downloads the robot's map from the Raspberry Pi
-% and draws it, refreshing every second.
-%
-% Based on the provided data_visualizer.m: same websave + readmatrix loop,
-% but the data is the map CSV written by RobotMap.py on the Pi.
-%
-% BEFORE RUNNING
-%   1. Start main_navigation.py on the Pi. It creates map_data.csv AND
-%      runs its own HTTP server on port 8000 (do NOT also run
-%      "python3 -m http.server"; if you did, stop it: pkill -f http.server).
-%   2. Put the Pi's IP address below (run `hostname -I` on the Pi).
-%      The laptop and the Pi must be on the same network.
-%
-% CONTROLLING THE ROBOT FROM THIS WINDOW
-%   Buttons at the bottom, or the keyboard (click on the figure first):
-%       Up arrow = Forward    Left arrow = Left    Right arrow = Right
-%       Exit button (or the "e" key) = shut the robot program down
-%   The robot refuses a new command while it is still moving ("busy").
-%   Typing commands in the Pi's terminal still works too.
-%
-% CSV columns (one row per node):   R X Y N NE E SE S SW W NW H
-%   R = 1 if the robot is at that node      X,Y = grid position (1 step = 50 cm)
-%   N..NW = state of each connection:
-%       0 unknown (black)   1 unconnected (light gray)   2 unexplored (blue)
-%       3 connected (green) 4 dead end (red)
-%   H = robot heading 0..7 (0 = N, 1 = NE, 2 = E, ...), used on the R = 1 row
-
-clc; clear; close all;
-
-% ---------- EDIT THESE ----------
 piIP     = "192.168.137.170";
 port     = 8000;
 fileName = "map_data.csv";
