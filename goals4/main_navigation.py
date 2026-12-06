@@ -1,49 +1,14 @@
 """
-main_navigation.py  --  Goals 3: Navigation and Mapping
+main_navigation.py 
 
-You are the robot's brain. The robot follows a path until it reaches an
-intersection, stops, and waits for your next typed command:
+    f / forward   
+    r / right     
+    l / left      
+    c / calibrate  
+    a / auto      
+    s / stop      
+    e / exit      
 
-    f / forward   follow the path ahead to the next intersection. If the
-                  path ends in a dead end the robot turns around by
-                  itself and follows it back. If there is no path ahead,
-                  it stays where it is.
-    r / right     rotate in place clockwise until it finds the next path
-    l / left      rotate in place counterclockwise until it finds the next path
-    c / calibrate measure the spin rate (needed to tell 45 deg apart)
-    a / auto      AUTO-EXPLORE (Goals 4): explore the whole map by itself
-    s / stop      stop an auto-explore (works while the robot is busy)
-    e / exit      stop the program and shut the robot down safely
-
-While it moves, it builds the map (RobotMap.py) and saves it to
-map_data.csv after every command, for MATLAB to download and draw.
-
-How the pieces of the manual fit in
------------------------------------
-Section 5 (filters)  : sensors = LineSensor(..., filtered=True), so all
-                       decisions use the level filter in IR.py.
-Section 2.2 (pull forward): on detecting an intersection the robot keeps
-                       rolling for PULL_FORWARD_DURATION so its wheel
-                       axle -- the pivot point -- ends up over the middle
-                       of the intersection before it turns.
-Section 3 (to MATLAB): the CSV is written next to this program. This
-                       program now starts its OWN small HTTP server (port
-                       8000) that serves the CSV AND accepts commands from
-                       map_visualizer.m, so you do NOT need to run
-                       "python3 -m http.server" yourself any more (if one
-                       is still running, stop it: pkill -f http.server).
-                       Commands can be typed here OR sent from MATLAB.
-Section 4 (the map)  : see RobotMap.py for the CSV layout.
-
-How it knows which compass direction a path is in
--------------------------------------------------
-Paths in the map are 45 degrees apart or more, so every path is in one
-of 8 compass directions. While rotating, the robot spins at a steady
-rate (PIVOT_RATE_DEG_PER_S), notes WHEN the center sensor first sees a
-path, converts that time into an angle, and rounds it to the nearest 45
-degrees. Everything is measured relative to the robot's own heading; the
-first intersection it finds becomes (0, 0), and the heading it starts
-with is called North.
 """
 
 import os
@@ -81,8 +46,17 @@ MAP_FILE = os.path.join(SERVE_DIR, "map_data.csv")
 HTTP_PORT = 8000
 
 # --- Calibration -- TUNE THESE on the real robot ---
-PULL_FORWARD_DURATION = 0.35     # s to keep rolling after an intersection is detected, so the axle ends up over its middle
-LEAVE_NODE_HOLDOFF = 0.40        # s after starting a leg during which intersections are ignored
+PULL_FORWARD_DURATION = 0.25     # s to keep rolling after an intersection is detected, so the axle ends up over its middle
+LEAVE_NODE_HOLDOFF = 0.30        # s after starting a leg during which intersections are ignored
+# --- Slow-down checks for false intersections and potholes (all in plain seconds) ---
+CREEP_LEVEL = 25                 # motor level (0-100) for the slow check crawl; raise it if the wheels stall
+INTERSECTION_CONFIRM_TIME = 0.20 # s -- after a wide reading first appears it must keep going this long to be a real intersection
+                                 # (a ~1 cm false branch is over almost at once; a real ~5 cm one keeps going)
+                                 # real intersections skipped -> make it SHORTER; false branches still stopping it -> LONGER
+CONFIRM_DROPOUT = 0.06          # s -- a wide reading may flicker off this briefly during the check without failing it
+FALSE_BRANCH_HOLDOFF = 0.08     # s after rejecting a false branch during which wide readings are ignored
+GAP_MAX_TIME = 0.33              # s -- a missing line shorter than this (pothole, <= 1 cm) is crossed, not treated as a dead end
+                                 # still turning around at potholes -> make it LONGER
 PIVOT_SPEED = 55                 # duty % while rotating in place (lower = steadier, too low may stall)
 PIVOT_RATE_DEG_PER_S = 180.0     # how fast the robot rotates at PIVOT_SPEED -- use the 'c' command to measure it
 PIVOT_LEAVE_CONFIRM = 0.03       # s the center sensor must be off the tape before it counts as "left it"
@@ -145,16 +119,6 @@ def wait_for_center(sensors, wantState, confirmDuration, deadline):
 
 
 def rotate_to_next_path(drive, sensors, direction):
-    """
-    Rotates in place until the center sensor finds the next path, then
-    stops. Returns (angleDeg, startedOnTape):
-      angleDeg      : estimated angle from the starting heading to the
-                      MIDDLE of the path that was found (None if no path
-                      turned up before PIVOT_TIMEOUT)
-      startedOnTape : True if a path was already under the center
-                      sensor when the rotation began (i.e. a path
-                      straight ahead)
-    """
     left, center, right = sensors.update()
     startedOnTape = bool(center)
 
@@ -239,11 +203,6 @@ stopEvent = threading.Event()     # set by "stop"; auto-explore checks it betwee
 
 
 class RobotRequestHandler(SimpleHTTPRequestHandler):
-    """
-    Serves files from this folder (so MATLAB can download map_data.csv)
-    and also understands   GET /cmd?c=<f|l|r|e>   from MATLAB. A command
-    is refused with "busy" while the robot is still executing the last one.
-    """
 
     def do_GET(self):
         url = urlparse(self.path)
@@ -325,16 +284,25 @@ def read_terminal_line(prompt):
 # ----------------------------------------------------------------------
 
 class Navigator:
-    def __init__(self, drive, sensors, robotMap):
+    def __init__(self, drive, sensors, robotMap, onChange=None):
+        """onChange: optional function called every time the map changes, so it can
+        be saved at once and MATLAB shows the map building up live."""
         self.drive = drive
         self.sensors = sensors
         self.map = robotMap
+        self.onChange = onChange
         self.pos = None     # (x, y) of the node we are at; None until the first intersection
         self.heading = 0    # 0..7, 0 = North (the direction we started facing)
+        drive.behaviors["CREEP"] = (CREEP_LEVEL, CREEP_LEVEL)   # slow, straight: used for the checks below
 
     def _sync_map(self):
         self.map.robotPos = self.pos
         self.map.heading = self.heading
+
+    def _changed(self):
+        """Tells the program the map just changed (it saves the CSV for MATLAB)."""
+        if self.onChange:
+            self.onChange()
 
     def report(self):
         if self.pos is None:
@@ -372,6 +340,7 @@ class Navigator:
 
         self.heading = newHeading
         self._sync_map()
+        self._changed()
         return steps    # how many 45-degree steps it turned (None = no path found)
 
     # --- Move Forward --------------------------------------------------
@@ -382,9 +351,13 @@ class Navigator:
             if not center:
                 self.map.markNoPath(self.pos, self.heading)
                 self._sync_map()
+                self._changed()
                 print("No path ahead -- staying put.")
                 return
             self.map.markPath(self.pos, self.heading)
+            self.map.moving = True          # MATLAB now draws the robot on its way along this path
+            self._sync_map()
+            self._changed()
 
         startPos = self.pos
         deadEndTurned = self.follow_path()
@@ -394,14 +367,48 @@ class Navigator:
         """Rolls on a little so the wheel axle ends up over the middle of the intersection."""
         self.drive.straight(duration=PULL_FORWARD_DURATION)
 
-    def follow_path(self):
+    def confirm_intersection(self):
         """
-        Line following (filtered sensors) until an intersection is
-        reached and the robot has pulled forward and stopped. Turns
-        around by itself at a dead end. Returns True if it did.
+        A wide reading (all sensors on tape) just appeared. Slow right
+        down and keep going straight a short distance: a real
+        intersection (~5 cm wide) keeps reading wide, a false branch or
+        patch (~1 cm) is over almost at once. Returns True only for a
+        real intersection.
         """
         drive, sensors = self.drive, self.sensors
+        drive.applyBehavior("CREEP")
+        startTime = time.time()
+        endTime = startTime + INTERSECTION_CONFIRM_TIME
+        lastWide = startTime
+
+        while time.time() < endTime:
+            state, _ = sensors.getState()
+            if state in (6, 8):
+                lastWide = time.time()
+            elif time.time() - lastWide > CONFIRM_DROPOUT:
+                print(f"  (false branch ignored: wide for only {lastWide - startTime:.2f} s of {INTERSECTION_CONFIRM_TIME:.2f} s)")
+                return False
+        print("  (intersection confirmed)")
+        return True
+
+    def cross_gap(self):
+        drive, sensors = self.drive, self.sensors
+        drive.applyBehavior("CREEP")
+        startTime = time.time()
+        endTime = startTime + GAP_MAX_TIME
+
+        while time.time() < endTime:
+            state, _ = sensors.getState()
+            if state != 1:
+                print(f"  (gap crossed: line back after {time.time() - startTime:.2f} s of {GAP_MAX_TIME:.2f} s)")
+                return True
+        print(f"  (no line for {GAP_MAX_TIME:.2f} s -- not a pothole)")
+        return False
+
+    def follow_path(self):
+        drive, sensors = self.drive, self.sensors
         lastDirection = "RIGHT"        # side of the most recent correction, used to pick which way to look first
+        lastState = 3                  # last normal tracking state seen
         deadEndTurned = False
         ignoreIntersectionsUntil = time.time() + LEAVE_NODE_HOLDOFF
 
@@ -410,19 +417,27 @@ class Navigator:
 
             if state in TRACKING_RESPONSE:
                 drive.applyBehavior(TRACKING_RESPONSE[state])
+                lastState = state
                 if state in (4, 2):
                     lastDirection = "RIGHT"
                 elif state in (7, 5):
                     lastDirection = "LEFT"
 
-            elif state in (6, 8):  # perpendicular extension under the sensors: an intersection
+            elif state in (6, 8):  # perpendicular extension under the sensors: maybe an intersection
                 if time.time() < ignoreIntersectionsUntil:
                     drive.applyBehavior("STRAIGHT")
-                else:
+                elif self.confirm_intersection():
                     self.pull_forward()
                     return deadEndTurned
+                else:
+                    ignoreIntersectionsUntil = time.time() + FALSE_BRANCH_HOLDOFF
 
             else:  # state 1: no path under any sensor
+                # Just drifted off to one side (far left / far right)? Then look for the line at once.
+                # Otherwise it may be a pothole: creep over it before deciding anything.
+                if lastState not in (2, 5) and self.cross_gap():
+                    continue  # tape is back -- it was only a gap
+
                 drive.stop()
                 if sweep_for_path(drive, sensors, lastDirection):
                     continue  # found it again (gently pushed off, or a sharp bend) -- tracking resumes
@@ -434,11 +449,6 @@ class Navigator:
                 ignoreIntersectionsUntil = time.time() + LEAVE_NODE_HOLDOFF
 
     def arrive(self, startPos, deadEndTurned):
-        """
-        Updates position and map after reaching an intersection.
-        startPos      : the node we left (None if we started mid-path)
-        deadEndTurned : True if we hit a dead end and came back
-        """
         back = (self.heading + 4) % 8   # the direction we just came from
 
         if startPos is None:
@@ -458,7 +468,9 @@ class Navigator:
         self.map.addNode(newPos)
         self.map.setState(newPos, back, backState)
         self.pos = newPos
+        self.map.moving = False
         self._sync_map()
+        self._changed()
 
 
 # ----------------------------------------------------------------------
@@ -486,7 +498,7 @@ def main():
     sensors = LineSensor(LEFT_IR_PIN, CENTER_IR_PIN, RIGHT_IR_PIN, filtered=True)
 
     robotMap = RobotMap()
-    navigator = Navigator(drive, sensors, robotMap)
+    navigator = Navigator(drive, sensors, robotMap, onChange=lambda: robotMap.save(MAP_FILE))
     robotMap.save(MAP_FILE)
     explorer = Explorer(navigator, robotMap, stopEvent, onStep=lambda: robotMap.save(MAP_FILE))
 
@@ -538,4 +550,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
